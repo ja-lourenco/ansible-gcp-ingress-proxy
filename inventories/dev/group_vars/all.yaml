@@ -1,0 +1,19 @@
+# GCP Configuration
+gcp_project_id: "{{ lookup('env', 'GCP_PROJECT_ID') }}"
+gcp_zone: "{{ lookup('env', 'VM_ZONE_DEV') }}"
+
+# Domain and DNS
+record: dev
+domain_name: "{{ lookup('env', 'CLOUDFLARE_DOMAIN') }}"
+full_domain: "{{ record }}.{{ domain_name }}"
+api_container_port: 3000
+frontend_container_port: 3001
+
+# Cloudflare (stored in GitLab CI variables)
+cloudflare_api_token: "{{ lookup('env', 'CLOUDFLARE_API_TOKEN') }}"
+cloudflare_zone: "{{ lookup('env', 'CLOUDFLARE_DOMAIN') }}"
+
+# GCP Firewall
+firewall_rule_name: allow-web-traffic-dev
+firewall_target_service_accounts:
+  - "{{ lookup('env', 'GCP_SERVICE_ACCOUNT') }}"

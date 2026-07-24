@@ -1,0 +1,164 @@
+stages:
+  - build-sonar
+  - build
+  - deploy
+
+variables:
+  SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"
+  GIT_DEPTH: "0"
+  IMAGE_NAME: "lawsuit-api"
+  IMAGE_REPO: "${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_REPO_NAME}/${IMAGE_NAME}"
+  API_DIR: "/opt/lawsuit/api"
+
+build-sonar:
+  stage: build-sonar
+  image:
+    name: sonarsource/sonar-scanner-cli:11
+    entrypoint: [""]
+  cache:
+    policy: pull-push
+    key: "sonar-cache-$CI_COMMIT_REF_SLUG"
+    paths:
+      - "${SONAR_USER_HOME}/cache"
+      - sonar-scanner/
+  script:
+    - sonar-scanner -Dsonar.host.url="${SONAR_HOST_URL}"
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == 'develop'
+
+.authentication: &authentication
+  - echo "🛡️ Authenticating with Workload Identity Federation..."
+  - echo ${GITLAB_OIDC_TOKEN} > $(pwd)/.ci_job_jwt_file
+  - gcloud iam workload-identity-pools create-cred-config ${GCP_WORKLOAD_IDENTITY_PROVIDER}
+    --service-account="${GCP_SERVICE_ACCOUNT}"
+    --output-file=.gcp_temp_cred.json
+    --credential-source-file=$(pwd)/.ci_job_jwt_file
+  - gcloud auth login --cred-file=$(pwd)/.gcp_temp_cred.json
+  - gcloud config set project ${GCP_PROJECT_ID}
+  - echo "✅ Authentication successful."
+
+.gcp_auth:
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com
+
+  before_script: *authentication
+
+.dev_config:
+  variables:
+    IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}-dev"
+    IMAGE_URI: "${IMAGE_REPO}:${IMAGE_TAG}"
+    LATEST_URI: "${IMAGE_REPO}:latest-dev"
+
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+
+build_dev:
+  extends:
+    - .gcp_auth
+    - .dev_config
+  stage: build
+  image: google/cloud-sdk:alpine
+  services:
+    - docker:29-dind
+
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: 1
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+
+  before_script:
+    - *authentication
+
+    - echo "🐋 Installing Docker CLI..."
+    - apk add --no-cache docker-cli
+    - gcloud auth configure-docker ${GCP_REGION}-docker.pkg.dev
+
+  script:
+    - echo "🐋 Building Docker image..."
+    - docker build -f Dockerfile.dev -t ${IMAGE_URI} -t ${LATEST_URI} .
+
+    - echo "📦 Pushing to Artifact Registry..."
+    - docker push ${IMAGE_URI}
+    - docker push ${LATEST_URI}
+
+    - echo "✅ Build and push completed successfully!"
+    - 'echo "Commit tag: ${IMAGE_URI}"'
+    - 'echo "Latest tag: ${LATEST_URI}"'
+
+deploy_dev:
+  extends:
+    - .gcp_auth
+    - .dev_config
+  stage: deploy
+  image: google/cloud-sdk:alpine
+
+  needs:
+    - build_dev
+
+  script:
+    - echo "🐋 Preparing Docker Compose files..."
+    - |
+      gcloud compute scp docker-compose.dev.yml ${VM_INSTANCE_NAME_DEV}:~/docker-compose.yml --zone=${VM_ZONE_DEV}
+
+    - echo "⚙️ Deploying to dev VM..."
+    - |
+      gcloud compute ssh ${VM_INSTANCE_NAME_DEV} \
+        --zone=${VM_ZONE_DEV} \
+        --command="
+            echo '🐋 Setting up Docker Compose directory...'
+            sudo mkdir -p ${API_DIR}
+            sudo mv ~/docker-compose.yml ${API_DIR}/docker-compose.yml
+            cd ${API_DIR}
+
+            echo '🔐 Handling secrets...'
+            gcloud secrets versions access latest --secret="lawsuit-api-dev" | sudo tee .env > /dev/null
+
+            echo '🔐 Writing Docker Compose environment variables...'
+            echo '' | sudo tee -a .env > /dev/null
+            echo '# Docker Compose' | sudo tee -a .env > /dev/null
+            echo 'IMAGE_NAME=${IMAGE_NAME}' | sudo tee -a .env > /dev/null
+            echo 'IMAGE_URI=${IMAGE_URI}' | sudo tee -a .env > /dev/null
+            sudo chmod 600 .env
+
+            echo '🐋 Deploying Docker Compose Stack...'
+            sudo docker compose pull
+            sudo docker compose up -d --remove-orphans
+            sudo docker image prune -af
+
+            echo '✅ Deployed Successfully!'
+            sudo docker compose ps
+        "
+
+deploy_ansible_dev:
+  extends:
+    - .gcp_auth
+  stage: deploy
+  image: google/cloud-sdk:alpine
+
+  before_script:
+    - *authentication
+
+    - echo "⚙️ Setting up Google Cloud credentials for Ansible..."
+    - export GOOGLE_APPLICATION_CREDENTIALS=$(pwd)/.gcp_temp_cred.json
+
+    - echo "⚙️ Installing Ansible..."
+    - apk add --no-cache ansible openssh-client py3-requests py3-google-auth
+
+    - echo "⚙️ Setting up Ansible directory..."
+    - cd infra
+    - chmod 755 ansible
+
+    - echo "⚙️ Installing Ansible collections..."
+    - cd ansible
+    - ansible-galaxy collection install google.cloud community.general
+
+  script:
+    - ansible-playbook playbooks/deploy.yml
+
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+      changes:
+        - infra/**/*

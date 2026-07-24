@@ -1,0 +1,83 @@
+- hosts: servers
+  become: true
+  vars_files:
+    - "../../inventories/dev/group_vars/all.yml"
+
+  tasks:
+    # GCP Firewall (runs on localhost)
+    - name: Create firewall rule
+      google.cloud.gcp_compute_firewall:
+        name: "{{ firewall_rule_name }}"
+        allowed:
+          - ip_protocol: tcp
+            ports: ["80", "443"]
+        source_ranges: ["0.0.0.0/0"]
+        target_service_accounts: "{{ firewall_target_service_accounts }}"
+        project: "{{ gcp_project_id }}"
+        auth_kind: application
+      delegate_to: localhost
+      run_once: true
+
+    # Fetch the Public IP (Standard GCP Metadata call)
+    - name: Fetch Public IP from Metadata
+      uri:
+        url: http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip
+        headers:
+          Metadata-Flavor: Google
+        return_content: true
+      register: vm_public_ip
+
+    # Cloudflare DNS (runs on localhost)
+    - name: Create DNS record
+      community.general.cloudflare_dns:
+        zone: "{{ domain_name }}"
+        record: "{{ record }}"
+        type: A
+        value: "{{ vm_public_ip.content }}"
+        api_token: "{{ cloudflare_api_token }}"
+      delegate_to: localhost
+      run_once: true
+
+    # VM setup
+    - name: Install packages
+      apt:
+        name: [nginx, certbot, python3-certbot-nginx]
+        state: present
+        update_cache: yes
+
+    - name: Configure Nginx (HTTP)
+      template:
+        src: ../templates/nginx-api.conf.j2
+        dest: /etc/nginx/sites-available/{{ full_domain }}
+      vars:
+        ssl_enabled: false
+      notify: reload nginx
+
+    - name: Force Nginx Reload
+      meta: flush_handlers
+
+    - name: Enable site
+      file:
+        src: /etc/nginx/sites-available/{{ full_domain }}
+        dest: /etc/nginx/sites-enabled/{{ full_domain }}
+        state: link
+      notify: reload nginx
+
+    - name: Get SSL cert
+      command: certbot --nginx -d {{ full_domain }} --non-interactive --agree-tos --register-unsafely-without-email --redirect
+      args:
+        creates: /etc/letsencrypt/live/{{ full_domain }}/fullchain.pem
+
+    - name: Configure Nginx (HTTPS)
+      template:
+        src: ../templates/nginx-api.conf.j2
+        dest: "/etc/nginx/sites-available/{{ full_domain }}"
+      vars:
+        ssl_enabled: true
+      notify: reload nginx
+
+  handlers:
+    - name: reload nginx
+      service:
+        name: nginx
+        state: reloaded

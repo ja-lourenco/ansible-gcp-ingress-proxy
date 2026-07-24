@@ -1,0 +1,99 @@
+server {
+  listen 80;
+  server_name {{ full_domain }};
+
+  # If SSL is enabled, redirect to HTTPS.
+  {% if ssl_enabled %}
+  return 301 https://$host$request_uri;
+  {% else %}
+  # NO SSL (HTTP ONLY)
+
+  # Redirect to nextjs internal API
+  location /api/proxy {
+      proxy_pass http://localhost:{{ frontend_container_port }};
+
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection 'upgrade';
+      proxy_set_header Host $host;
+      proxy_cache_bypass $http_upgrade;
+  }
+  
+  # API Block
+  location /api {
+      proxy_pass http://localhost:{{ api_container_port }};
+
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection 'upgrade';
+      proxy_set_header Host $host;
+      proxy_cache_bypass $http_upgrade;
+  }
+
+  # Frontend Block
+  location / {
+      proxy_pass http://localhost:{{ frontend_container_port }};
+
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection 'upgrade';
+      proxy_set_header Host $host;
+      proxy_cache_bypass $http_upgrade;
+  }
+  {% endif %}
+}
+
+{% if ssl_enabled %}
+server {
+  listen 443 ssl;
+  server_name {{ full_domain }};
+
+  ssl_certificate /etc/letsencrypt/live/{{ full_domain }}/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/{{ full_domain }}/privkey.pem;
+  
+  include /etc/letsencrypt/options-ssl-nginx.conf;
+  ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+  # Redirect to nextjs internal API
+  location /api/proxy {
+      proxy_pass http://localhost:{{ frontend_container_port }};
+      
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection 'upgrade';
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_cache_bypass $http_upgrade;
+  }
+
+  # API BLOCK
+  location /api {
+      proxy_pass http://localhost:{{ api_container_port }};
+      
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection 'upgrade';
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_cache_bypass $http_upgrade;
+  }
+
+  # FRONTEND BLOCK
+  location / {
+      proxy_pass http://localhost:{{ frontend_container_port }};
+      
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection 'upgrade';
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_cache_bypass $http_upgrade;
+  }
+}
+{% endif %}
